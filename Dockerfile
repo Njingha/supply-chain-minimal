@@ -1,14 +1,18 @@
-# VERSION VOLONTAIREMENT VULNERABLE (commit 1) : image complète, Flask ancien,
-# serveur de dev, exécution en root.
-FROM python:3.9
-
-ARG GIT_SHA=unknown
-ENV GIT_SHA=${GIT_SHA}
+# Image slim : moins de paquets, donc moins de surface d'attaque
+FROM python:3.12-slim
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
 
+# Compte sans privilèges : les fichiers de l'app restent à root, donc non modifiables
+RUN useradd --create-home --uid 10001 appuser
+USER 10001
+
+# Déclaré à la fin : le SHA change à chaque commit sans invalider le cache des couches précédentes
+ARG GIT_SHA=unknown
+ENV GIT_SHA=${GIT_SHA}
+
 EXPOSE 8000
-CMD ["flask", "--app", "app", "run", "--host=0.0.0.0", "--port=8000"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "app:app"]

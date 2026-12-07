@@ -1,6 +1,9 @@
 # Image slim : moins de paquets, donc moins de surface d'attaque
 FROM python:3.12-slim
 
+# Correctifs Debian publiés après la construction de l'image de base
+RUN apt-get update     && apt-get upgrade -y --no-install-recommends     && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

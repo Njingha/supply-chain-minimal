@@ -90,6 +90,8 @@ API Flask minimale : `GET /health` renvoie `{"status": "ok"}`, `GET /version` re
 | #2 | `a79b8e1` | `python:3.12-slim`, Flask 3.1.3, Werkzeug 3.1.9, gunicorn 27.0.1, utilisateur non-root | Encore bloqué : **7 HIGH** dans les paquets Debian 13.8 de l'image de base |
 | [#3](https://github.com/Njingha/supply-chain-minimal/actions/runs/47837674892) | `4fedae0` | `apt-get upgrade` au build pour appliquer les correctifs Debian | Trivy OK. Tentative 1 : push refusé (`denied`). Tentative 2 : **succès complet** |
 
+![Run 2 : 7 HIGH](docs/02-run2-7-high.png)
+
 Le run #2 est le plus instructif : une image de base récente et allégée n'est pas pour autant exempte de vulnérabilités. Elle est figée à sa date de construction, et les correctifs publiés ensuite doivent être appliqués.
 
 ### Incident non expliqué
@@ -102,11 +104,11 @@ Effet secondaire utile : cette image orpheline (`sha256:1f013cb1…`), produite 
 
 | Critère | Preuve | Résultat |
 |---|---|---|
-| 1. Image vulnérable bloquée | Run #1 : échec à l'étape Trivy, étapes push et signature ignorées. ![Trivy bloque](docs/01-trivy-rouge.png) | ✅ |
-| 2. Image corrigée publiée et signée | Run #3 vert, entrée Rekor dans l'étape de signature. ![CI verte](docs/02-ci-verte-signature.png) | ✅ |
-| 3. Vérification OK, identité stricte | Job `verify` en CI, et `cosign verify` en local (v3.1.5). ![verify OK](docs/03-cosign-verify-ok.png) | ✅ |
-| 4. Image non signée refusée | `Error: no signatures found` sur `sha256:1f013cb1…`. ![verify KO](docs/04-cosign-verify-ko.png) | ✅ |
-| 5. Image liée au commit | `{"commit":"4fedae02f5eb32858da161b6ac0bc1cf531d08db"}`. ![version](docs/05-version.png) | ✅ |
+| 1. Image vulnérable bloquée | Run #1 : échec à l'étape Trivy, étapes push et signature ignorées.<br>![Trivy bloque](docs/01-trivy-rouge.png) | ✅ |
+| 2. Image corrigée publiée et signée | Run #3 vert : build, scan, push, signature et vérification réussis.<br>![CI verte](docs/03-ci-verte.png) | ✅ |
+| 3. Vérification OK, identité stricte | Job `verify` en CI, et `cosign verify` en local (v3.1.5).<br>![verify OK](docs/04-cosign-verify-ok.png) | ✅ |
+| 4. Image non signée refusée | `Error: no signatures found` sur `sha256:1f013cb1…`.<br>![verify KO](docs/05-cosign-verify-ko.png) | ✅ |
+| 5. Image liée au commit | `{"commit":"4fedae02f5eb32858da161b6ac0bc1cf531d08db"}`.<br>![version](docs/06-version.png) | ✅ |
 
 Image signée : `ghcr.io/njingha/supply-chain-minimal@sha256:9afa239b83b07dc2d94920f2ae97a5b8ef420ad31aa9ef4a7da3f27122aafbb6`
 

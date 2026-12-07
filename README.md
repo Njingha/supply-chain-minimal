@@ -1,6 +1,6 @@
 # Supply chain sécurisée minimale : build, scan, sign, verify
 
-Partie 1 d'une série DevSecOps. Une image de conteneur n'est publiée que si elle passe un scan de vulnérabilités, puis elle est signée sans clé privée et vérifiable par n'importe qui.
+Série DevSecOps en deux parties. **Partie 1** : une image de conteneur n'est publiée que si elle passe un scan de vulnérabilités, puis elle est signée sans clé privée et vérifiable par n'importe qui. **Partie 2** : un cluster Kubernetes refuse de lancer toute image qui ne porte pas cette signature.
 
 ## 1. Cahier des charges
 
@@ -133,8 +133,81 @@ En remplaçant le digest par `sha256:1f013cb1ea468b6cd9b63a172893491b197336b6762
 - **Build peu reproductible** : `apt-get upgrade` fait varier l'image d'un build à l'autre (les deux tentatives du run #3 ont produit des digests différents). Alternative : épingler l'image de base par digest et la mettre à jour avec Dependabot ou Renovate.
 - **Dépendances indirectes non épinglées** (Jinja2, Click, etc.) et pas de vérification par hash à l'installation.
 - **Format de signature** : GHCR ne prend pas en charge l'API OCI « referrers » ; Cosign v3 a stocké la signature sous un tag `sha256-<digest>` (ancien format).
-- **Rien n'empêche encore de déployer une image non signée** : c'est l'objet de la partie 2.
+- **Rien n'empêche, à ce stade, de déployer une image non signée** : c'est l'objet de la partie 2.
 
-## Partie 2 à venir
+## 5. Partie 2 : refuser les images non signées au déploiement
 
-Cluster local kind et Kyverno : refuser au déploiement toute image qui ne passe pas cette même vérification d'identité.
+### Objectif
+
+La partie 1 produit une signature, mais rien n'oblige à la vérifier. La partie 2 place cette vérification à l'entrée d'un cluster Kubernetes : un pod dont l'image n'est pas signée par le workflow de ce dépôt est rejeté avant même d'être créé.
+
+### Architecture
+
+```
+ kubectl run / Deployment (namespace "demo")
+       |
+       v
+ API server Kubernetes
+       |
+       v
+ webhook d'admission Kyverno  -- règle require-signed-images
+       |
+       |-- lit la signature sur GHCR, vérifie le certificat (Fulcio) et l'entrée Rekor
+       |-- identité exigée : supply-chain.yml de ce dépôt sur main, émetteur GitHub Actions
+       |
+       +-- OK    --> tag remplacé par le digest vérifié, pod créé
+       +-- KO    --> requête refusée, rien n'est créé
+```
+
+| Composant | Version | Rôle |
+|---|---|---|
+| kind | v0.33.0 | Cluster Kubernetes local (v1.37) dans Docker, gratuit |
+| Kyverno | v1.20.0 | Contrôleur d'admission qui applique la règle |
+| `ImageValidatingPolicy` | `policies.kyverno.io/v1` | Nouvelle API de Kyverno dédiée à la vérification d'images |
+
+Fichiers : [k8s/namespace.yaml](k8s/namespace.yaml) et [k8s/policy-signed-images.yaml](k8s/policy-signed-images.yaml).
+
+### Choix de conception
+
+- **Même identité que la partie 1** : le cluster applique exactement la vérification de `cosign verify`, rien de plus permissif.
+- **Toutes les images du namespace** (`glob: "*"`) : une image publique comme `nginx` est refusée elle aussi, puisqu'elle n'est pas signée par ce workflow.
+- **`mutateDigest`** : un pod demandé par tag est réécrit avec le digest vérifié. Si le tag est déplacé ensuite, les nouveaux pods ne changent pas d'image sans contrôle.
+- **`failurePolicy: Fail`** : si Kyverno ne peut pas vérifier (registry ou Rekor injoignable), il refuse au lieu de laisser passer.
+- **Portée limitée au namespace `demo`** (label `supply-chain/enforce`) : appliquée à tout le cluster, une règle aussi stricte bloquerait les composants système.
+- **Outils vérifiés avant usage** : empreinte SHA-256 de kind contrôlée, et manifeste Kyverno vérifié avec cosign (`Verified OK`, identité `release-publish.yaml@refs/tags/v1.20.0` du dépôt officiel). La même logique que la partie 1, appliquée à ses propres outils.
+
+### Résultats
+
+| Test | Image | Résultat |
+|---|---|---|
+| 1 | Image signée (`sha256:9afa239b…`) | ✅ Acceptée, pod `Running` |
+| 2 | Image du dépôt **non signée** (`sha256:1f013cb1…`) | ⛔ Refusée : `no signatures found` |
+| 3 | `nginx:latest` | ⛔ Refusée : `no signatures found` |
+| 4 | Image signée appelée par son **tag** | ✅ Acceptée, digest `@sha256:9afa239b…` ajouté par Kyverno |
+
+![Kyverno refuse les images non signées](docs/07-kyverno-demo.png)
+
+Le risque identifié avant de commencer est levé : Kyverno lit correctement la signature produite par Cosign v3 et stockée sur GHCR.
+
+### Reproduire
+
+Prérequis : Docker, `kubectl`, [kind](https://github.com/kubernetes-sigs/kind/releases).
+
+```bash
+kind create cluster --name supply-chain
+kubectl create -f https://github.com/kyverno/kyverno/releases/download/v1.20.0/install.yaml
+kubectl -n kyverno wait --for=condition=Available deployment --all --timeout=300s
+kubectl apply -f k8s/namespace.yaml -f k8s/policy-signed-images.yaml
+
+img=ghcr.io/njingha/supply-chain-minimal
+kubectl -n demo run signee --image=$img@sha256:9afa239b83b07dc2d94920f2ae97a5b8ef420ad31aa9ef4a7da3f27122aafbb6   # accepté
+kubectl -n demo run non-signee --image=$img@sha256:1f013cb1ea468b6cd9b63a172893491b197336b6762e4f4fe77de378b0c72228   # refusé
+```
+
+### Limites
+
+- **Seul le namespace `demo` est protégé.** Un pod lancé ailleurs n'est pas contrôlé.
+- **Kyverno est un point de contrôle unique** : un compte administrateur du cluster peut supprimer la règle ou le webhook.
+- **La règle n'accepte qu'un seul signataire.** En production, il faudrait aussi autoriser les signatures des éditeurs d'images de confiance.
+- **Démonstration locale** : le cluster kind n'est pas rejoué automatiquement en CI.
+- **La vérification a lieu à la création du pod.** Une signature n'expire pas, et une image signée qui se révèle vulnérable plus tard reste acceptée.

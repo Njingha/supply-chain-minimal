@@ -1,0 +1,7 @@
+# Namespace protégé : la règle ne s'applique qu'aux namespaces portant ce label
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+  labels:
+    supply-chain/enforce: "true"

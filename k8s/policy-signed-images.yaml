@@ -1,0 +1,40 @@
+# Refuse tout pod dont une image n'est pas signée par le workflow CI de ce dépôt.
+# Même identité et même émetteur que le `cosign verify` de la partie 1.
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: require-signed-images
+spec:
+  # Deny : la requête est rejetée (et non simplement journalisée)
+  validationActions: [Deny]
+  # Fail : si Kyverno ne peut pas vérifier (Rekor injoignable, erreur), on refuse aussi
+  failurePolicy: Fail
+  webhookConfiguration:
+    timeoutSeconds: 30
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchLabels:
+        supply-chain/enforce: "true"
+  # Toutes les images, pas seulement les nôtres : une image publique non signée par nous est refusée
+  matchImageReferences:
+    - glob: "*"
+  validationConfigurations:
+    required: true
+    # Remplace un tag par le digest vérifié : on déploie exactement ce qui a été vérifié
+    mutateDigest: true
+  attestors:
+    - name: github
+      cosign:
+        keyless:
+          identities:
+            - subject: "https://github.com/Njingha/supply-chain-minimal/.github/workflows/supply-chain.yml@refs/heads/main"
+              issuer: "https://token.actions.githubusercontent.com"
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors.github])).all(n, n > 0)
+      message: "Image refusée : non signée par supply-chain.yml (main) de Njingha/supply-chain-minimal"

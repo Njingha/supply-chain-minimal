@@ -3,6 +3,9 @@
 # Seuls platform-sec, le compte bris de glace (system:masters) et quelques comptes techniques
 # nommés peuvent créer, modifier ou supprimer les policies Kyverno, les PolicyExceptions
 # et les CRD Kyverno (supprimer une CRD efface tous ses objets sans passer par l'admission).
+# Le compte admin quotidien de kind (kubernetes-admin, groupe kubeadm:cluster-admins) n'est
+# volontairement PAS exempté : il doit agir en tant que platform-sec, ce qui laisse une trace.
+# system:masters n'est utilisé que par super-admin.conf, sur le nœud : vrai bris de glace.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

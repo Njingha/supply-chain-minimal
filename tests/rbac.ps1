@@ -4,7 +4,9 @@
 #   k8s/namespace.yaml, k8s/policy-signed-images.yaml, k8s/rbac/, k8s/vap/, tests/bob-rbac-trop-large.yaml
 #
 # Les identités alice, bob et carol sont simulées par impersonation (--as / --as-group)
-# depuis le compte kind (system:masters, compte bris de glace).
+# depuis le compte kind kubernetes-admin (groupe kubeadm:cluster-admins, lié à cluster-admin).
+# Ce compte n'est PAS dans system:masters : la VAP le bloque, il doit agir explicitement
+# en tant que platform-sec (impersonation, tracée dans l'audit).
 # Les tests destructifs utilisent --dry-run=server : la requête traverse toute l'admission,
 # mais rien n'est réellement supprimé si une barrière ne fonctionne pas.
 #
@@ -12,6 +14,8 @@
 # Code de sortie : 0 si tout est conforme, 1 sinon.
 
 $ErrorActionPreference = 'Continue'
+# Affiche correctement les accents renvoyés par kubectl
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $img      = 'ghcr.io/njingha/supply-chain-minimal'
 $signee   = "$img@sha256:9afa239b83b07dc2d94920f2ae97a5b8ef420ad31aa9ef4a7da3f27122aafbb6"
@@ -55,7 +59,8 @@ function Test-Cas {
         [string]$Barriere,
         [scriptblock]$Commande
     )
-    $sortie = (& $Commande 2>&1 | Out-String).Trim()
+    # Chaque ligne convertie en texte : évite l'affichage NativeCommandError de PowerShell 5.1
+    $sortie = (& $Commande 2>&1 | ForEach-Object { "$_" } | Out-String).Trim()
     $accepte = ($LASTEXITCODE -eq 0)
 
     if ($Attendu -eq 'Accepté') {
@@ -130,11 +135,13 @@ Test-Cas 'bob (RBAC trop large)' 'Supprimer la CRD des policies' 'Refusé' 'VAP'
 Test-Cas 'bob (RBAC trop large)' 'Créer une PolicyException' 'Refusé' 'VAP' {
     $polex | kubectl create -f - --dry-run=server @bob }
 
-# Compte bris de glace (system:masters) : même lui ne passe pas Kyverno
-Test-Cas 'admin (system:masters)' 'Image non signée dans test-bypass' 'Refusé' 'Kyverno' {
+# Compte admin de kind (kubeadm:cluster-admins) : même lui ne passe ni Kyverno ni la VAP
+Test-Cas 'admin (cluster-admin)' 'Image non signée dans test-bypass' 'Refusé' 'Kyverno' {
     kubectl -n test-bypass run rbac-non-signee --image=$nonSigne --restart=Never }
-Test-Cas 'admin (system:masters)' 'Modifier la policy' 'Accepté' '' {
+Test-Cas 'admin (cluster-admin)' 'Modifier la policy sans se déclarer platform-sec' 'Refusé' 'VAP' {
     kubectl label imagevalidatingpolicy $policy rbac-test=admin --overwrite --dry-run=server }
+Test-Cas 'admin (cluster-admin)' 'Modifier la policy en tant que platform-sec' 'Accepté' '' {
+    kubectl label imagevalidatingpolicy $policy rbac-test=admin --overwrite --dry-run=server --as=admin --as-group=platform-sec }
 
 Remove-PodsDeTest
 

@@ -1,0 +1,58 @@
+# Deuxième barrière, indépendante de Kyverno : évaluée en CEL par l'API server lui-même.
+# Fonctionne même si Kyverno est en panne ou désinstallé, et même si le RBAC est trop large.
+# Seuls platform-sec, le compte bris de glace (system:masters) et quelques comptes techniques
+# nommés peuvent créer, modifier ou supprimer les policies Kyverno, les PolicyExceptions
+# et les CRD Kyverno (supprimer une CRD efface tous ses objets sans passer par l'admission).
+# Le compte admin quotidien de kind (kubernetes-admin, groupe kubeadm:cluster-admins) n'est
+# volontairement PAS exempté : il doit agir en tant que platform-sec, ce qui laisse une trace.
+# system:masters n'est utilisé que par super-admin.conf, sur le nœud : vrai bris de glace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: protect-supply-chain-policies
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["policies.kyverno.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["imagevalidatingpolicies", "policyexceptions"]
+      - apiGroups: ["kyverno.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["policyexceptions"]
+      - apiGroups: ["apiextensions.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE", "DELETE"]
+        resources: ["customresourcedefinitions"]
+  matchConditions:
+    # Parmi les CRD, seules celles de Kyverno sont concernées
+    - name: crd-kyverno-uniquement
+      expression: >-
+        request.resource.group != 'apiextensions.k8s.io' || request.name.endsWith('.kyverno.io')
+  variables:
+    - name: groups
+      expression: "has(request.userInfo.groups) ? request.userInfo.groups : []"
+  validations:
+    - expression: >-
+        'platform-sec' in variables.groups
+        || 'system:masters' in variables.groups
+        || request.userInfo.username in [
+             'system:serviceaccount:kyverno:kyverno-admission-controller',
+             'system:serviceaccount:kyverno:kyverno-background-controller',
+             'system:serviceaccount:kyverno:kyverno-cleanup-controller',
+             'system:serviceaccount:kyverno:kyverno-reports-controller',
+             'system:serviceaccount:kube-system:namespace-controller'
+           ]
+      messageExpression: >-
+        'Refusé par la VAP protect-supply-chain-policies : ' + request.userInfo.username
+        + " n'appartient pas à platform-sec (" + request.operation + ' ' + request.resource.resource + ')'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: protect-supply-chain-policies
+spec:
+  policyName: protect-supply-chain-policies
+  validationActions: [Deny]

@@ -1,0 +1,29 @@
+# Fixture de test, pas un manifeste de production.
+# bob reçoit volontairement un RBAC trop large sur Kyverno et ses CRD,
+# pour démontrer que la VAP le bloque quand même.
+# Il n'a aucun droit sur admissionregistration.k8s.io : avec ces droits, il pourrait
+# supprimer le binding de la VAP (limite documentée dans le README).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: test-bob-trop-large
+rules:
+  - apiGroups: ["policies.kyverno.io", "kyverno.io"]
+    resources: ["*"]
+    verbs: ["*"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: test-bob-trop-large
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: test-bob-trop-large
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: bob

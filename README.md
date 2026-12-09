@@ -1,6 +1,6 @@
 # Supply chain sécurisée minimale : build, scan, sign, verify
 
-Série DevSecOps en deux parties. **Partie 1** : une image de conteneur n'est publiée que si elle passe un scan de vulnérabilités, puis elle est signée sans clé privée et vérifiable par n'importe qui. **Partie 2** : un cluster Kubernetes refuse de lancer toute image qui ne porte pas cette signature.
+Série DevSecOps en trois parties. **Partie 1** : une image de conteneur n'est publiée que si elle passe un scan de vulnérabilités, puis elle est signée sans clé privée et vérifiable par n'importe qui. **Partie 2** : un cluster Kubernetes refuse de lancer toute image qui ne porte pas cette signature. **Partie 3** : cette règle s'applique partout par défaut, et personne en dehors de l'équipe sécurité ne peut la contourner.
 
 ## 1. Cahier des charges
 
@@ -173,7 +173,7 @@ Fichiers : [k8s/namespace.yaml](k8s/namespace.yaml) et [k8s/policy-signed-images
 - **Toutes les images du namespace** (`glob: "*"`) : une image publique comme `nginx` est refusée elle aussi, puisqu'elle n'est pas signée par ce workflow.
 - **`mutateDigest`** : un pod demandé par tag est réécrit avec le digest vérifié. Si le tag est déplacé ensuite, les nouveaux pods ne changent pas d'image sans contrôle.
 - **`failurePolicy: Fail`** : si Kyverno ne peut pas vérifier (registry ou Rekor injoignable), il refuse au lieu de laisser passer.
-- **Portée limitée au namespace `demo`** (label `supply-chain/enforce`) : appliquée à tout le cluster, une règle aussi stricte bloquerait les composants système.
+- **Portée limitée au namespace `demo`** (label `supply-chain/enforce`) : appliquée à tout le cluster, une règle aussi stricte bloquerait les composants système. *Remplacé en partie 3 par une exclusion des seuls namespaces système.*
 - **Outils vérifiés avant usage** : empreinte SHA-256 de kind contrôlée, et manifeste Kyverno vérifié avec cosign (`Verified OK`, identité `release-publish.yaml@refs/tags/v1.20.0` du dépôt officiel). La même logique que la partie 1, appliquée à ses propres outils.
 
 ### Résultats
@@ -206,8 +206,107 @@ kubectl -n demo run non-signee --image=$img@sha256:1f013cb1ea468b6cd9b63a1728934
 
 ### Limites
 
-- **Seul le namespace `demo` est protégé.** Un pod lancé ailleurs n'est pas contrôlé.
-- **Kyverno est un point de contrôle unique** : un compte administrateur du cluster peut supprimer la règle ou le webhook.
+- **Seul le namespace `demo` est protégé.** Un pod lancé ailleurs n'est pas contrôlé. *Levé en partie 3.*
+- **Kyverno est un point de contrôle unique** : un compte administrateur du cluster peut supprimer la règle ou le webhook. *Réduit en partie 3 (RBAC et VAP), pas supprimé.*
 - **La règle n'accepte qu'un seul signataire.** En production, il faudrait aussi autoriser les signatures des éditeurs d'images de confiance.
 - **Démonstration locale** : le cluster kind n'est pas rejoué automatiquement en CI.
 - **La vérification a lieu à la création du pod.** Une signature n'expire pas, et une image signée qui se révèle vulnérable plus tard reste acceptée.
+
+## 6. Partie 3 : enforcement par défaut et protection de la règle
+
+### Objectif
+
+La partie 2 avait deux trous : la règle ne s'appliquait qu'aux namespaces portant un label, et n'importe quel administrateur pouvait la supprimer. La partie 3 vise :
+
+1. une image non signée refusée **dans tous les namespaces**, sauf une liste fermée de namespaces système ;
+2. seul le groupe `platform-sec` peut modifier les policies, les PolicyExceptions, les webhooks et les namespaces ;
+3. une deuxième barrière, **indépendante de Kyverno**, qui protège la règle elle-même ;
+4. une démonstration rejouable par script, et des limites écrites noir sur blanc.
+
+### Architecture : trois barrières
+
+```
+ requête kubectl
+       |
+       v
+ [1] RBAC (Role-Based Access Control)          qui a le droit de faire quoi ?
+       |   alice (devs) : rôle `edit` dans team-a seulement
+       |   carol (platform-sec) : écriture sur policies, exceptions, webhooks, namespaces
+       v
+ [2] VAP (ValidatingAdmissionPolicy)           évaluée en CEL par l'API server, sans Kyverno
+       |   création, modification, suppression des policies Kyverno, des PolicyExceptions
+       |   et des CRD Kyverno : réservées à platform-sec, même si le RBAC est trop large
+       v
+ [3] Kyverno (webhook d'admission)             l'image est-elle signée par notre CI ?
+       |   tous les namespaces sauf kube-system, kube-public, kube-node-lease,
+       |   kyverno, local-path-storage
+       v
+ objet créé
+```
+
+| Barrière | Fichier | Ce qu'elle arrête |
+|---|---|---|
+| RBAC (Role-Based Access Control) | [k8s/rbac/](k8s/rbac/) | un dev qui veut supprimer la policy, créer une exception, un namespace ou toucher au webhook |
+| VAP (ValidatingAdmissionPolicy) | [k8s/vap/protect-policies.yaml](k8s/vap/protect-policies.yaml) | un compte à qui l'on a donné par erreur trop de droits sur Kyverno |
+| Kyverno | [k8s/policy-signed-images.yaml](k8s/policy-signed-images.yaml) | une image non signée, quel que soit l'auteur de la requête |
+
+### Choix de conception
+
+- **Exclusion par nom, pas par label.** Le sélecteur porte sur `kubernetes.io/metadata.name`, que l'API server force à la valeur du nom du namespace. Un label posé à la main pourrait être retiré par quiconque a le droit de modifier le namespace, et le RBAC ne sait pas autoriser « modifier un namespace sauf ses labels ».
+- **`local-path-storage` exclu** : propre à kind, il provisionne les volumes. Sans exclusion, aucun volume ne pourrait plus être créé.
+- **`edit` pour les devs, jamais `admin`.** Kyverno agrège au rôle `admin` (et non à `edit`) le droit de créer des PolicyExceptions et des policies namespacées. Vérifié dans le manifeste d'installation de Kyverno v1.20.0, puis sur le cluster avec `kubectl auth can-i --list` : `edit` n'a que la lecture sur les ressources Kyverno.
+- **PolicyExceptions désactivées ET réservées.** Kyverno 1.20 sert deux API d'exceptions (`kyverno.io` et `policies.kyverno.io`). Elles sont désactivées par défaut (`--enablePolicyException=false`) : une exception créée par le compte admin et visant exactement la policy n'a pas empêché le refus. En plus, le RBAC et la VAP réservent leur création à `platform-sec` : si quelqu'un réactive le drapeau un jour, aucune exception ne pourra déjà exister.
+- **La VAP protège aussi les CRD Kyverno.** Supprimer la CRD `imagevalidatingpolicies.policies.kyverno.io` efface toutes les policies d'un coup, sans que chacune passe par l'admission.
+- **Exemptions de la VAP par nom exact** : les quatre comptes de service de Kyverno, et le `namespace-controller` (sinon un namespace contenant une PolicyException resterait bloqué en `Terminating`).
+- **Le compte admin quotidien n'est pas exempté.** kubeadm place `kubernetes-admin` dans le groupe `kubeadm:cluster-admins`, lié à `cluster-admin`, et non dans `system:masters`. Pour modifier une policy, l'admin doit agir explicitement en tant que `platform-sec` (`--as=... --as-group=platform-sec`) : un geste délibéré, visible dans l'audit, à la manière de `sudo`. Seul `system:masters` (fichier `super-admin.conf`, présent uniquement sur le nœud) est exempté : c'est le vrai compte bris de glace.
+- **Tests destructifs en `--dry-run=server`** : la requête traverse toute la chaîne d'admission, mais si une barrière était défaillante, rien ne serait réellement supprimé.
+
+### Résultats
+
+Le script [tests/rbac.ps1](tests/rbac.ps1) joue chaque scénario et vérifie non seulement que la requête est refusée, mais **par quelle barrière** : un refus par la mauvaise barrière cacherait un trou.
+
+| Qui | Action | Attendu | Barrière |
+|---|---|---|---|
+| alice (devs) | Image signée dans `team-a` | Accepté | |
+| alice | Image non signée dans `team-a` | Refusé | Kyverno |
+| alice | Créer un namespace | Refusé | RBAC |
+| alice | Supprimer la policy | Refusé | RBAC |
+| alice | Créer une PolicyException | Refusé | RBAC |
+| alice | Modifier le webhook Kyverno | Refusé | RBAC |
+| alice | Usurper un ServiceAccount de `team-a` | Accepté (droit de `edit`, voir limites) | |
+| ServiceAccount `team-a:default` | Supprimer la policy | Refusé | RBAC |
+| carol (platform-sec) | Modifier la policy | Accepté | |
+| bob (RBAC volontairement trop large) | Supprimer la policy | Refusé | VAP |
+| bob | Supprimer la CRD des policies | Refusé | VAP |
+| bob | Créer une PolicyException | Refusé | VAP |
+| admin (cluster-admin) | Image non signée dans `test-bypass` | Refusé | Kyverno |
+| admin | Modifier la policy sans se déclarer `platform-sec` | Refusé | VAP |
+| admin | Modifier la policy en tant que `platform-sec` | Accepté | |
+
+![Sortie du script de tests](docs/08-rbac-tests.png)
+
+### Reproduire
+
+Après la section « Reproduire » de la partie 2 (cluster kind et Kyverno installés). L'ordre compte : la policy doit être appliquée **avant** la VAP, sinon le compte admin devra le faire en tant que `platform-sec`.
+
+```powershell
+kubectl apply -f k8s/namespace.yaml -f k8s/policy-signed-images.yaml
+kubectl apply -f k8s/rbac/
+kubectl apply -f k8s/vap/ -f tests/bob-rbac-trop-large.yaml
+powershell -ExecutionPolicy Bypass -File tests\rbac.ps1
+```
+
+`tests/bob-rbac-trop-large.yaml` est une fixture de test : elle donne volontairement trop de droits à `bob`. Ne pas l'appliquer ailleurs que sur un cluster de démonstration.
+
+### Limites connues
+
+- **`system:masters` contourne le RBAC.** Le compte bris de glace (`super-admin.conf`) ne doit servir qu'en urgence. Il reste soumis à Kyverno, mais il peut supprimer la policy, la VAP ou Kyverno.
+- **`cluster-admin` n'est pas arrêté, seulement freiné.** Il peut usurper `platform-sec`, ou supprimer le binding de la VAP. La VAP protège contre l'erreur et le RBAC mal dosé, pas contre un administrateur malveillant ou un kubeconfig admin volé. La vraie parade : pas de compte `cluster-admin` au quotidien, des comptes nominatifs via OIDC (OpenID Connect).
+- **Webhooks et VAP protégés uniquement par le RBAC.** Kubernetes n'envoie pas à l'admission les requêtes qui portent sur les `ValidatingWebhookConfiguration`, `MutatingWebhookConfiguration`, `ValidatingAdmissionPolicy` et leurs bindings : sinon un webhook ou une VAP défaillants pourraient empêcher leur propre réparation.
+- **Usurpation de ServiceAccount par les devs.** Le rôle intégré `edit` permet d'usurper tout ServiceAccount de son namespace, d'en générer le jeton ou de lancer un pod sous son identité. Règle à tenir : aucun droit cluster, ni aucun droit sur Kyverno, pour un ServiceAccount d'un namespace de dev.
+- **Namespaces exclus non contrôlés.** Un pod lancé dans `kube-system` ou `kyverno` n'est pas vérifié. Seul le RBAC empêche les devs d'y écrire.
+- **Pods statiques et accès direct au nœud** (`crictl`, manifestes dans `/etc/kubernetes/manifests`) échappent à l'admission. Parade : aucun accès aux nœuds, ce qui est le cas sur un Kubernetes managé.
+- **Fail closed.** `failurePolicy: Fail` avec Kyverno à un seul réplica : si Kyverno tombe, plus aucun pod ne démarre hors des namespaces exclus. Choix assumé ; en production, plusieurs réplicas et un PodDisruptionBudget.
+- **Les PolicyExceptions dépendent d'un drapeau.** Quiconque peut modifier le déploiement de Kyverno peut réactiver les exceptions. Le RBAC et la VAP empêchent alors leur création, mais le drapeau lui-même n'est protégé que par le RBAC sur le namespace `kyverno`.
+- **La règle vise les pods, pas les contrôleurs.** Un Deployment avec une image non signée est accepté, puis ses pods sont refusés : l'erreur n'apparaît que dans les événements du ReplicaSet.
+- **Héritées des parties 1 et 2** : la signature atteste un scan valide au moment du build, pas face aux CVE (Common Vulnerabilities and Exposures) publiées depuis ; `apt-get upgrade` rend le build non reproductible ; les pods déjà en cours d'exécution ne sont pas revérifiés.

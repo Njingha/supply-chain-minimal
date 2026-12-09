@@ -1,0 +1,38 @@
+# Seul le groupe platform-sec peut modifier ce qui décide de l'admission :
+# policies d'images, PolicyExceptions (les deux API), webhooks, VAP et namespaces.
+# Noms de ressources vérifiés dans le manifeste d'installation de Kyverno v1.20.0.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: supply-chain-policy-admin
+rules:
+  - apiGroups: ["policies.kyverno.io"]
+    resources: ["imagevalidatingpolicies", "policyexceptions"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Ancienne API des exceptions, toujours servie par Kyverno 1.20
+  - apiGroups: ["kyverno.io"]
+    resources: ["policyexceptions"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources:
+      - validatingwebhookconfigurations
+      - mutatingwebhookconfigurations
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: supply-chain-policy-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: supply-chain-policy-admin
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: platform-sec

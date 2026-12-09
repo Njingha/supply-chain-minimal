@@ -17,9 +17,19 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
+    # Enforcement par défaut : tous les namespaces sauf une liste fermée de namespaces système.
+    # On filtre sur le nom (label posé par l'API server, non modifiable), pas sur un label
+    # qu'un utilisateur ayant le droit de modifier un namespace pourrait retirer.
     namespaceSelector:
-      matchLabels:
-        supply-chain/enforce: "true"
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - kyverno
+            - local-path-storage  # spécifique à kind : provisionnement des volumes
   # Toutes les images, pas seulement les nôtres : une image publique non signée par nous est refusée
   matchImageReferences:
     - glob: "*"
